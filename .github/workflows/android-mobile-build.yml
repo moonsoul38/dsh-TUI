@@ -48,6 +48,9 @@ jobs:
       - name: Existing vim-mode regression
         run: node scripts/verify-vim-mode.mjs
 
+      - name: Adaptive multi-line status footer regression
+        run: node --import tsx/esm scripts/verify-statusbar-wrap.tsx
+
       - name: Pack installable tarball
         run: |
           mkdir -p dist

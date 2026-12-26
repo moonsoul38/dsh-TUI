@@ -3,13 +3,14 @@ import { Box, Text, useTerminalSize, useTheme } from '../ui.js'
 import type { Color } from '../ink/styles.js'
 import { formatTokens } from '../terminal-utils/format.js'
 import { t } from '../i18n.js'
+import { stringWidth } from '../ink/stringWidth.js'
 import { applyPluginFieldsOrder, formatCacheHitRate, formatCacheHitRateFor, formatContextUsage, DEFAULT_STATUS_BAR, normalizeStatusBar, resolveCacheScope, type StatusBarConfig } from '../tuiDisplayPrefs.js'
 export { formatCacheHitRate } from '../tuiDisplayPrefs.js'
 import { estimateSessionCostSnapshotCny, isDeepSeekOfficialProvider, isPeakHour } from '../deepseekPricing.js'
 import { getActiveBrand } from '../branding.js'
 import { ActivityLine, contextPressurePct, type ActivityLineValue } from '../components/ActivityLine.js'
 import { formatClock } from '../trajectory/format.js'
-import { GoalStatusChip } from '../components/GoalTodoPanel.js'
+import { GoalStatusChip, goalStatusChipText } from '../components/GoalTodoPanel.js'
 import { formatGoalBudget } from '../channel/goal-command.js'
 import { formatJobDuration, type BackgroundJobState } from '../dsh-adapter/jobs.js'
 import type { TuiStatusFieldEntry, TuiStatusFieldSlot, TuiStatusFieldTone } from '../dsh-adapter/status.js'
@@ -143,6 +144,8 @@ type HoverTarget = BuiltinHoverTarget | `plugin:${string}`
 type FieldPart = {
   key: string
   node: React.ReactNode
+  /** Plain visible text used to pack fields into 1–3 footer rows. */
+  measure: string
   /** Present when the field shows a detail readout on hover. */
   id?: HoverTarget
   /** Present when the field's own text may be truncated: hovering pops a
@@ -202,6 +205,64 @@ function FieldLine({
   )
 }
 
+/** Footer fields flow into at most this many rows before the tail is clipped. */
+const MAX_STATUS_FIELD_ROWS = 3
+const FIELD_SEPARATOR = ' · '
+const FIELD_SEPARATOR_WIDTH = stringWidth(FIELD_SEPARATOR)
+
+function fieldPartWidth(part: FieldPart): number {
+  return stringWidth(part.measure)
+}
+
+function fieldLineWidth(parts: readonly FieldPart[]): number {
+  let width = 0
+  for (const [index, part] of parts.entries()) {
+    width += (index > 0 ? FIELD_SEPARATOR_WIDTH : 0) + fieldPartWidth(part)
+  }
+  return width
+}
+
+/**
+ * Greedy field packing: one row when everything fits, two when it does not,
+ * three when two is still insufficient. Overflow past the third row is clipped
+ * (with a trailing ellipsis when it fits) so the footer never grows further.
+ */
+function packFieldRows(parts: readonly FieldPart[], maxWidth: number): { rows: FieldPart[][]; dropped: boolean } {
+  const rows: FieldPart[][] = []
+  let current: FieldPart[] = []
+  let currentWidth = 0
+  let dropped = false
+  for (const part of parts) {
+    const width = fieldPartWidth(part)
+    const needed = current.length === 0 ? width : currentWidth + FIELD_SEPARATOR_WIDTH + width
+    if (current.length > 0 && needed > maxWidth) {
+      rows.push(current)
+      current = []
+      currentWidth = 0
+      if (rows.length >= MAX_STATUS_FIELD_ROWS) {
+        dropped = true
+        break
+      }
+    }
+    current.push(part)
+    currentWidth = current.length === 1 ? width : currentWidth + FIELD_SEPARATOR_WIDTH + width
+  }
+  if (current.length > 0) {
+    if (rows.length < MAX_STATUS_FIELD_ROWS) rows.push(current)
+    else dropped = true
+  }
+  if (dropped && rows.length > 0) {
+    const last = rows[rows.length - 1]!
+    const more: FieldPart = {
+      key: 'more',
+      measure: '…',
+      node: <Text dimColor>…</Text>,
+    }
+    if (fieldLineWidth([...last, more]) <= maxWidth) last.push(more)
+  }
+  return { rows, dropped }
+}
+
 /** Admit one host-normalized plugin field into a `FieldPart`. The id (and
  *  therefore the hover affordance) exists only when the plugin declared a
  *  detail: a field with nothing to say on hover must not catch the pointer. */
@@ -210,6 +271,7 @@ function toFieldPart(field: TuiStatusFieldEntry): FieldPart {
   const color = FIELD_TONE_COLOR[field.tone]
   return {
     key: id,
+    measure: field.text,
     ...(field.detail === undefined ? {} : { id }),
     ...(field.onClick === undefined ? {} : { onClick: field.onClick }),
     node: color === undefined
@@ -337,6 +399,7 @@ export function StatusLine({
   if (statusBar.thinking && channel.reasoningEffort !== undefined) {
     contextParts.push({
       key: 'effort',
+      measure: String(channel.reasoningEffort),
       // The hover id rides only with the click target: the segment's whole
       // detail line IS the affordance (level + /effort), so promising it
       // without the picker behind it would be a lie.
@@ -371,14 +434,16 @@ export function StatusLine({
       : backendMode.id === 'bypassPermissions' || backendMode.id === 'dontAsk'
         ? 'warning'
         : backendMode.id === 'plan' ? 'planMode' : 'inactiveShimmer'
+    const modeText = backendMode === undefined ? modeDisplayName(channel.mode) : backendMode.name
     contextParts.push({
       key: 'mode',
+      measure: modeText,
       ...(backendMode === undefined ? {} : { id: 'mode' as const, onClick: backendMode.onOpen }),
       node: (
         <Text
           color={modeColour}
         >
-          {backendMode === undefined ? modeDisplayName(channel.mode) : backendMode.name}
+          {modeText}
         </Text>
       ),
     })
@@ -435,9 +500,11 @@ export function StatusLine({
       channel.tokens,
     )
     if (cacheRate !== undefined) {
+      const cacheText = `${t('status-cache-label')}${cacheRate}`
       contextParts.push({
         key: 'cache',
         id: 'cache',
+        measure: cacheText,
         node: (
           <Text color="inactiveShimmer">
             <Text dimColor>{t('status-cache-label')}</Text>{cacheRate}
@@ -450,26 +517,30 @@ export function StatusLine({
   let tpsPart: FieldPart | undefined
   if (statusBar.tps && channel.tps !== undefined) {
     if (channel.working && channel.tpsSamples.length === 0) {
+      const gauge = renderTpsGauge(channel.tps, channel.tps)
       tpsPart = {
         key: 'tps',
         id: 'tps',
+        measure: `${gauge} ${Math.round(channel.tps)} tps`,
         node: (
           <Text>
-            {renderTpsGauge(channel.tps, channel.tps)}{' '}
+            {gauge}{' '}
             <Text dimColor>{Math.round(channel.tps)} tps</Text>
           </Text>
         ),
       }
     } else if (channel.tpsSamples.length > 0) {
       const peak = Math.max(...channel.tpsSamples.map(sample => sample.tps), channel.tps)
+      const meter = channel.working
+        ? renderTpsGauge(channel.tps, peak)
+        : renderTpsSparkline(channel.tpsSamples)
       tpsPart = {
         key: 'tps',
         id: 'tps',
+        measure: `${meter} ${Math.round(channel.tps)} tps`,
         node: (
           <Text>
-            {channel.working
-              ? renderTpsGauge(channel.tps, peak)
-              : renderTpsSparkline(channel.tpsSamples)}{' '}
+            {meter}{' '}
             {speedColor(channel.tps, `${Math.round(channel.tps)}`)} tps
           </Text>
         ),
@@ -478,6 +549,7 @@ export function StatusLine({
       tpsPart = {
         key: 'tps',
         id: 'tps',
+        measure: `${Math.round(channel.tps)} t/s`,
         node: <Text dimColor>{Math.round(channel.tps)} t/s</Text>,
       }
     }
@@ -502,6 +574,7 @@ const selectionBadge = formatSelectionBadge(channel.selection)
     : {
         key: 'jobs',
         id: 'jobs',
+        measure: `● ${liveJobs.length}`,
         node: (
           <Text color="toolDotTask">
             {'● '}{liveJobs.length}
@@ -513,13 +586,15 @@ const selectionBadge = formatSelectionBadge(channel.selection)
   const startingPart: FieldPart | undefined = channel.ready === false && channel.startupFailure === undefined
     ? {
         key: 'starting',
+        measure: t('status-starting', { backend: channel.backendCapabilities?.backendLabel ?? 'DSH' }),
         node: <Text color="warning">{t('status-starting', { backend: channel.backendCapabilities?.backendLabel ?? 'DSH' })}</Text>,
       }
     : undefined
+  const modelText = channel.modelDisplay ?? channel.model
   const builtinLeft: FieldPart[] = [
     ...(startingPart !== undefined ? [startingPart] : []),
     ...(statusBar.model
-      ? [{ key: 'model', id: 'model' as const, flexShrink: 0, ...(modelPicker === undefined ? {} : { onClick: modelPicker.onOpen }), node: <Text color="inactiveShimmer">{channel.modelDisplay ?? channel.model}</Text> }]
+      ? [{ key: 'model', id: 'model' as const, flexShrink: 0, measure: modelText, ...(modelPicker === undefined ? {} : { onClick: modelPicker.onOpen }), node: <Text color="inactiveShimmer">{modelText}</Text> }]
       : []),
     ...(tpsPart !== undefined ? [tpsPart] : []),
     ...(jobsPart !== undefined ? [jobsPart] : []),
@@ -528,6 +603,7 @@ const selectionBadge = formatSelectionBadge(channel.selection)
       ? [{
           key: 'tokens',
           id: 'tokens' as const,
+          measure: `${formatTokens(channel.tokens.input)}→${formatTokens(channel.tokens.output)}`,
           node: (
             <Text color="inactiveShimmer">
               {formatTokens(channel.tokens.input)}→{formatTokens(channel.tokens.output)}
@@ -546,15 +622,20 @@ const selectionBadge = formatSelectionBadge(channel.selection)
     // A backend that reports its own session cost (Claude `total_cost_usd`)
     // wins over the local DeepSeek estimate: the reported figure is the bill.
     ...(statusBar.cost && channel.costReport !== undefined
-      ? [{
-          key: 'cost',
-          id: 'cost' as const,
-          node: (
-            <Text color="inactiveShimmer">
-              {channel.costReport.source === 'estimate' ? t('status-cost-label') : ''}{formatCostReport(channel.costReport)}
-            </Text>
-          ),
-        }]
+      ? [(() => {
+          const report = channel.costReport!
+          const costText = `${report.source === 'estimate' ? t('status-cost-label') : ''}${formatCostReport(report)}`
+          return {
+            key: 'cost',
+            id: 'cost' as const,
+            measure: costText,
+            node: (
+              <Text color="inactiveShimmer">
+                {costText}
+              </Text>
+            ),
+          }
+        })()]
       : []),
     ...(statusBar.cost && channel.costReport === undefined && isDeepSeekOfficialProvider(channel.provider)
       ? (() => {
@@ -566,18 +647,23 @@ const selectionBadge = formatSelectionBadge(channel.selection)
           fallbackModel: channel.model,
         })
         return estimate !== undefined && (estimate.total > 0 || estimate.unpricedTokens > 0)
-          ? [{
-              key: 'cost',
-              id: 'cost' as const,
-              node: (
-                <Text color="inactiveShimmer">
-                  {t('status-cost-label')}
-                  {estimate.total > 0
-                    ? <>¥{estimate.total.toFixed(2)} {t(isPeakHour() ? 'cost-now-peak' : 'cost-now-idle')}</>
-                    : <> {t('cost-unpriced', { tokens: formatTokens(estimate.unpricedTokens) })}</>}
-                </Text>
-              ),
-            }]
+          ? [(() => {
+              const costText = `${t('status-cost-label')}${
+                estimate.total > 0
+                  ? `¥${estimate.total.toFixed(2)} ${t(isPeakHour() ? 'cost-now-peak' : 'cost-now-idle')}`
+                  : ` ${t('cost-unpriced', { tokens: formatTokens(estimate.unpricedTokens) })}`
+              }`
+              return {
+                key: 'cost',
+                id: 'cost' as const,
+                measure: costText,
+                node: (
+                  <Text color="inactiveShimmer">
+                    {costText}
+                  </Text>
+                ),
+              }
+            })()]
           : []
       })()
       : []),
@@ -590,6 +676,7 @@ const selectionBadge = formatSelectionBadge(channel.selection)
     ...(selectionBadge !== undefined
       ? [{
           key: 'ideSelection',
+          measure: selectionBadge,
           node: (
             <Text color="ide" wrap="truncate">{selectionBadge}</Text>
           ),
@@ -600,6 +687,7 @@ const selectionBadge = formatSelectionBadge(channel.selection)
       ? [{
           key: 'goal',
           id: 'goal' as const,
+          measure: goalStatusChipText(channel.goal, channel.minimalUi),
           node: <GoalStatusChip goal={channel.goal} minimal={channel.minimalUi} />,
         }]
       : []),
@@ -608,6 +696,7 @@ const selectionBadge = formatSelectionBadge(channel.selection)
           {
             key: 'git',
             id: 'git' as const,
+            measure: channel.gitBranch ?? '',
             node: <Text color="professionalBlue">{channel.gitBranch}</Text>,
           },
         ]
@@ -617,6 +706,7 @@ const selectionBadge = formatSelectionBadge(channel.selection)
           key: 'cwd',
           id: 'cwd' as const,
           flexShrink: 2,
+          measure: statusBar.compact ? compactCwdText(channel, displayCwd) : displayCwd,
           node: (
             <Text color="inactiveShimmer">
               {statusBar.compact ? compactCwd(channel, displayCwd) : displayCwd}
@@ -628,6 +718,7 @@ const selectionBadge = formatSelectionBadge(channel.selection)
       ? [{
           key: 'title',
           id: 'title' as const,
+          measure: channel.sessionTitle ?? '',
           // The title truncates mid-word when the right-aligned group
           // overflows; the tooltip carries the full string.
           tooltip: channel.sessionTitle,
@@ -641,6 +732,7 @@ const selectionBadge = formatSelectionBadge(channel.selection)
       ? [{
           key: 'sessionId',
           id: 'sessionId' as const,
+          measure: `#${sessionShortId.slice(0, 8)}`,
           node: <Text dimColor>{`#${sessionShortId.slice(0, 8)}`}</Text>,
         }]
       : []),
@@ -717,11 +809,47 @@ const selectionBadge = formatSelectionBadge(channel.selection)
       ? <Text color="inactiveShimmer">{hint}</Text>
       : null
   const compactFields = [...leftFields, ...rightFields]
+  const ctxPart: FieldPart | undefined = ctxNode === undefined
+    ? undefined
+    : {
+        key: 'context',
+        id: 'ctx' as const,
+        measure: `ctx ${formattedContext}`,
+        node: ctxNode,
+      }
   const fullLeftFields = [
     ...leftFields,
-    ...(ctxNode !== undefined ? [{ key: 'context', id: 'ctx' as const, node: ctxNode }] : []),
+    ...(ctxPart !== undefined ? [ctxPart] : []),
   ]
-  const hasStatusFields = compactFields.length > 0 || ctxNode !== undefined
+  const hasStatusFields = compactFields.length > 0 || ctxPart !== undefined
+  // Keep the existing single-row footer byte-identical when every enabled
+  // field fits; only overflow moves the fields into 1–3 wrapped rows.
+  const contentWidth = Math.max(1, columns - 2)
+  const compactFieldsWidth = fieldLineWidth(compactFields)
+  const compactFitsOneLine = compactFields.length === 0
+    ? ctxPart === undefined || fieldPartWidth(ctxPart) <= contentWidth
+    : compactFieldsWidth + (ctxPart === undefined ? 0 : 2 + fieldPartWidth(ctxPart)) <= contentWidth
+  const fullLeftWidth = fieldLineWidth(fullLeftFields)
+  const fullRightWidth = fieldLineWidth(rightFields)
+  const fullFitsOneLine = fullLeftFields.length === 0 || rightFields.length === 0
+    ? fullLeftWidth + fullRightWidth <= contentWidth
+    : fullLeftWidth + 2 + fullRightWidth <= contentWidth
+  const wrappedParts = statusBar.compact
+    ? [...compactFields, ...(ctxPart === undefined ? [] : [ctxPart])]
+    : [...fullLeftFields, ...rightFields]
+  const wrappedRows = packFieldRows(wrappedParts, contentWidth)
+  const wrappedFieldRows: React.ReactNode = (
+    <Box flexDirection="column" width="100%">
+      {wrappedRows.rows.map((row, index) => (
+        <Box key={`status-fields-${index}`} flexDirection="row" width="100%" height={1} overflow="hidden">
+          <FieldLine
+            parts={row.map(part => ({ ...part, flexShrink: 1 }))}
+            hoverProps={hoverProps}
+          />
+        </Box>
+      ))}
+    </Box>
+  )
   // Mounted whenever the footer carries hoverable chrome — idle it may sit
   // blank. The minimal UI keeps the old contract: no hover details, the row
   // appears only for real content (which its defaults never produce).
@@ -764,30 +892,34 @@ const selectionBadge = formatSelectionBadge(channel.selection)
         ) : null}
         {/* Row 2: optional status fields — every field is independently gated. */}
         {hasStatusFields ? statusBar.compact ? (
-          <Box flexDirection="row" justifyContent="space-between" gap={2}>
-            <Box flexGrow={1} flexShrink={1} flexDirection="row" overflow="hidden">
-              <FieldLine parts={compactFields} hoverProps={hoverProps} />
-            </Box>
-            {ctxNode !== undefined ? (
-              <Box flexShrink={0} {...hoverProps('ctx')}>
-                <Text wrap="truncate">{ctxNode}</Text>
+          compactFitsOneLine ? (
+            <Box flexDirection="row" justifyContent="space-between" gap={2}>
+              <Box flexGrow={1} flexShrink={1} flexDirection="row" overflow="hidden">
+                <FieldLine parts={compactFields} hoverProps={hoverProps} />
               </Box>
-            ) : null}
-          </Box>
+              {ctxNode !== undefined ? (
+                <Box flexShrink={0} {...hoverProps('ctx')}>
+                  <Text wrap="truncate">{ctxNode}</Text>
+                </Box>
+              ) : null}
+            </Box>
+          ) : wrappedFieldRows
         ) : (
-          <Box flexDirection="row" justifyContent="space-between" gap={2}>
-            <Box flexGrow={1} flexShrink={1} flexDirection="row" overflow="hidden">
-              <FieldLine parts={fullLeftFields} hoverProps={hoverProps} />
+          fullFitsOneLine ? (
+            <Box flexDirection="row" justifyContent="space-between" gap={2}>
+              <Box flexGrow={1} flexShrink={1} flexDirection="row" overflow="hidden">
+                <FieldLine parts={fullLeftFields} hoverProps={hoverProps} />
+              </Box>
+              <Box
+                justifyContent="flex-end"
+                flexShrink={2}
+                flexDirection="row"
+                overflow="hidden"
+              >
+                <FieldLine parts={rightFields} hoverProps={hoverProps} />
+              </Box>
             </Box>
-            <Box
-              justifyContent="flex-end"
-              flexShrink={2}
-              flexDirection="row"
-              overflow="hidden"
-            >
-              <FieldLine parts={rightFields} hoverProps={hoverProps} />
-            </Box>
-          </Box>
+          ) : wrappedFieldRows
         ) : null}
         {/* Row 3: one stable hint/activity/detail area plus an optional
             wake. Permanently mounted at a fixed height — hover swaps what it
@@ -1209,6 +1341,12 @@ function basename(path: string): string {
  *  breadcrumb that keeps the project as the anchor (`project›relative`) and
  *  names the directory a move out of the project landed in. The anchor is
  *  dimmed so the relative half reads as position, not as part of the name. */
+function compactCwdText(channel: Channel, displayCwd: string): string {
+  const breadcrumb = compactWorkingDirectory(channel, homeDir())
+  if (breadcrumb === undefined) return basename(displayCwd)
+  return `${breadcrumb.anchor}${breadcrumb.separator}${breadcrumb.target}`
+}
+
 function compactCwd(channel: Channel, displayCwd: string): React.ReactNode {
   const breadcrumb = compactWorkingDirectory(channel, homeDir())
   if (breadcrumb === undefined) return basename(displayCwd)

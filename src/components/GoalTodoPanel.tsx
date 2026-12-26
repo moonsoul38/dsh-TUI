@@ -49,14 +49,19 @@ function formatDuration(ms: number): string {
  * no-emoji contract.
  */
 export function GoalStatusChip({ goal, minimal = false }: { goal: ChannelGoal; minimal?: boolean }): React.ReactNode {
-  const progress = goal.budget === undefined ? `${goal.roundsStarted}/${goal.maxGoalRounds}` : formatGoalBudgetCompact(goal.budget)
   return (
     <Text color={phaseColor(goal.phase)} dimColor={goal.phase === 'complete'}>
-      {minimal
-        ? `goal ${progress}`
-        : `${PHASE_GLYPH[goal.phase]} ${progress}`}
+      {goalStatusChipText(goal, minimal)}
     </Text>
   )
+}
+
+/** Plain text of the footer goal chip (shared with footer width measurement). */
+export function goalStatusChipText(goal: ChannelGoal, minimal = false): string {
+  const progress = goal.budget === undefined
+    ? `${goal.roundsStarted}/${goal.maxGoalRounds}`
+    : formatGoalBudgetCompact(goal.budget)
+  return minimal ? `goal ${progress}` : `${PHASE_GLYPH[goal.phase]} ${progress}`
 }
 
 function PhaseBadge({
