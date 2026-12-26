@@ -10,7 +10,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rea
 import { mkdir, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
-import { basename, delimiter, dirname, isAbsolute, join, posix, win32 } from 'node:path'
+import { basename, delimiter, dirname, isAbsolute, join, posix, resolve, win32 } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { inspect } from 'node:util'
 import type { Context } from '@deepseek-ai/cordis'
@@ -27,6 +27,11 @@ import { PROCESS_SHUTDOWN_TIMEOUT_MS, type ProcessExitSeam } from './process-exi
 
 /** The diagnostic prefix the host's own boot uses. */
 const BIN_NAME = 'dsh'
+/**
+ * Termux's offline package renames itself to `dsh-termux` but keeps the same
+ * CLI layout (including the `./profile-boot` export) as `@deepseek-ai/dsh`.
+ */
+const HOST_PACKAGE_ALIASES: readonly string[] = ['dsh-termux']
 /** Cordis fiber state "active" (dsh-app-boot FIBER_ACTIVE). */
 const FIBER_ACTIVE = 2
 /** Cordis proxy target symbol (matches host-access.ts without importing cordis). */
@@ -475,10 +480,26 @@ export function resolveLauncherPath(script: string, base: string, platform: Node
 function isHostPackage(dir: string): boolean {
   try {
     const manifest: unknown = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))
-    return typeof manifest === 'object' && manifest !== null && (manifest as { name?: unknown }).name === HOST_PACKAGE
+    if (typeof manifest !== 'object' || manifest === null) return false
+    const name = (manifest as { name?: unknown }).name
+    return typeof name === 'string' && (name === HOST_PACKAGE || HOST_PACKAGE_ALIASES.includes(name))
   } catch {
     return false
   }
+}
+
+/** Resolve a string export target (or its default/import condition) by subpath. */
+function exportedSubpath(exports: unknown, subpath: string): string | undefined {
+  if (typeof exports !== 'object' || exports === null || Array.isArray(exports)) return undefined
+  const entry = (exports as Record<string, unknown>)[subpath]
+  if (typeof entry === 'string') return entry
+  if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return undefined
+  const fields = entry as Record<string, unknown>
+  for (const key of ['default', 'import', 'node']) {
+    const value = fields[key]
+    if (typeof value === 'string') return value
+  }
+  return undefined
 }
 
 /**
@@ -492,15 +513,33 @@ export async function loadHostDsh(packageDir: string | undefined = undefined): P
     packageDir = found.packageDir
   }
   let version = 'unknown'
+  let packageName: string = HOST_PACKAGE
+  let exports: unknown
   try {
-    const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8')) as { version?: unknown }
+    const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8')) as {
+      version?: unknown
+      name?: unknown
+      exports?: unknown
+    }
     if (typeof manifest.version === 'string') version = manifest.version
+    if (typeof manifest.name === 'string') packageName = manifest.name
+    exports = manifest.exports
   } catch {
   }
   const hostRequire = createRequire(join(packageDir, 'package.json'))
+  const resolveFromHost = (require: NodeJS.Require, specifier: string): string => {
+    // A renamed host package cannot self-reference `@deepseek-ai/dsh/profile-boot`
+    // by name, so resolve its internal subpath through the package's own
+    // exports map instead (Termux's dsh-termux layout).
+    if (packageName !== HOST_PACKAGE && specifier.startsWith(`${HOST_PACKAGE}/`)) {
+      const target = exportedSubpath(exports, `.${specifier.slice(HOST_PACKAGE.length)}`)
+      if (target !== undefined) return resolve(packageDir, target)
+    }
+    return require.resolve(specifier)
+  }
   const importFrom = async (require: NodeJS.Require, specifier: string): Promise<unknown> => {
     try {
-      return await import(pathToFileURL(require.resolve(specifier)).href)
+      return await import(pathToFileURL(resolveFromHost(require, specifier)).href)
     } catch (error) {
       throw new Error(`dsh ${version} at ${packageDir}: ${specifier} does not load (${error instanceof Error ? error.message.split('\n')[0] : String(error)})`, { cause: error })
     }

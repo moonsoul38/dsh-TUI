@@ -62,14 +62,18 @@ if (loaded === undefined) {
 
 // ── 3. fake hosts, each missing one piece ─────────────────────────────
 const fakeRoot = mkdtempSync(join(tmpdir(), 'verify-host-contract-'))
-interface FakeOptions { readonly dropExport?: { readonly key: string; readonly name: string }; readonly dropModule?: string }
+interface FakeOptions {
+  readonly dropExport?: { readonly key: string; readonly name: string }
+  readonly dropModule?: string
+  readonly packageName?: string
+}
 let fakeCount = 0
 /** A host package laid out as npm installs it: nested node_modules, a bin. */
 function fakeHost(options: FakeOptions = {}): string {
   const dir = join(fakeRoot, `host-${fakeCount++}`, 'lib', 'node_modules', '@deepseek-ai', 'dsh')
   mkdirSync(join(dir, 'lib'), { recursive: true })
   writeFileSync(join(dir, 'package.json'), JSON.stringify({
-    name: HOST_PACKAGE, version: '0.0.0-fake.0', type: 'module', bin: { dsh: 'lib/bin.js' },
+    name: options.packageName ?? HOST_PACKAGE, version: '0.0.0-fake.0', type: 'module', bin: { dsh: 'lib/bin.js' },
     exports: { './profile-boot': './lib/profile-boot.js', './package.json': './package.json' },
   }))
   for (const spec of HOST_MODULES) {
@@ -107,6 +111,22 @@ const rejection = async (dir: string): Promise<string | undefined> => {
   }
 }
 check('the complete fake host passes the probe', await rejection(fakeHost()) === undefined, await rejection(fakeHost()))
+// Termux's offline tarball renames the package to dsh-termux while keeping
+// the @deepseek-ai/dsh layout and profile-boot export; the entry must accept
+// it (and resolve its self-subpath through the exports map).
+const renamedHost = fakeHost({ packageName: 'dsh-termux' })
+check('the renamed Termux host package passes the probe', await rejection(renamedHost) === undefined, await rejection(renamedHost))
+writeFileSync(join(renamedHost, 'lib', 'bin.js'), '#!/usr/bin/env node\n')
+chmodSync(join(renamedHost, 'lib', 'bin.js'), 0o755)
+const renamedBin = join(fakeRoot, 'renamed-bin')
+mkdirSync(renamedBin)
+symlinkSync(join(renamedHost, 'lib', 'bin.js'), join(renamedBin, 'dsh'))
+const renamedLocated = findHostDsh({ PATH: renamedBin, HOME: fakeRoot, DSH_TUI_DISABLE_HOST_CACHE: '1' })
+check(
+  'findHostDsh follows a renamed Termux host package',
+  'packageDir' in renamedLocated && realpathSync(renamedLocated.packageDir) === realpathSync(renamedHost),
+  renamedLocated,
+)
 for (const spec of HOST_MODULES) {
   const short = spec.specifier.replace(/^@deepseek-ai\//u, '')
   for (const name of spec.exports) {

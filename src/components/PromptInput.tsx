@@ -462,6 +462,35 @@ interface ProvidedMatches {
 const NO_PROVIDED_MATCHES: ProvidedMatches = Object.freeze({ query: '', items: [] })
 
 /**
+ * Whether a single-line slash draft should put `/vim` into COMMAND mode.
+ *
+ * COMMAND is what keeps slash commands usable while INSERT treats every
+ * Enter as a newline: the draft starts with `/`, and it is either the bare
+ * slash, has a command/argument completion, or names a known command. An
+ * unknown slash string (for example `/tmp/file` or `/sdcard/...`) is NOT a
+ * command draft: it falls back to INSERT and Enter inserts a newline there.
+ */
+function isVimCommandDraft(
+  text: string,
+  channel: Pick<Channel, 'commandCompletions' | 'commandList'>,
+  completions?: readonly unknown[],
+): boolean {
+  if (!text.startsWith('/') || /[\r\n]/u.test(text)) return false
+  if (text === '/') return true
+  try {
+    const rows = completions ?? channel.commandCompletions(text)
+    if (rows.length > 0) return true
+    const parsed = parseCommandName(text)
+    if (parsed === undefined) return false
+    return isHiddenCommandName(parsed.name)
+      || isLocalCommandName(parsed.name)
+      || channel.commandList.some(entry => entry.name === parsed.name)
+  } catch {
+    return false
+  }
+}
+
+/**
  * Owner-held slot for the composer draft, so a screen that unmounts the
  * prompt (every early return in Chat) does not discard what the user typed.
  *
@@ -744,10 +773,12 @@ export function PromptInput({
    * vim editing mode (`/vim` toggle): when on, Esc switches the prompt to
    * its NORMAL submode where bare keys are vim keys instead of text, and
    * i/a/o (…) return to INSERT. Enabled in insert mode so the transition
-   * is seamless; the mode is session-scoped (not persisted).
+   * is seamless; an INSERT draft shaped like a slash command shows COMMAND
+   * (and keeps Enter's command completion/execution), unknown slash paths
+   * fall back to INSERT. The mode is session-scoped (not persisted).
    */
   const [vimEnabled, setVimEnabled] = React.useState(false)
-  /** Insert submode (false = vim NORMAL). */
+  /** Insert submode (false = vim NORMAL; true = INSERT or derived COMMAND). */
   const [vimInsert, setVimInsert] = React.useState(true)
   const vimEnabledRef = React.useRef(false)
   const vimInsertRef = React.useRef(true)
@@ -1335,6 +1366,10 @@ export function PromptInput({
   const suggestions = suggestionsHoldFrom === undefined
     ? completions
     : [...normalCompletions, ...completions.filter(completion => holdOf(completion.commandLine))]
+  // `/vim` COMMAND mode is derived from the live draft: INSERT becomes
+  // COMMAND as soon as the draft is a command-shaped slash line, and falls
+  // back to INSERT when it stops being one (e.g. `/tmp/file`).
+  const vimCommand = vimEnabled && vimInsert && isVimCommandDraft(value, channel, completions)
   // Cursor movement can shrink the candidate list without editing the draft;
   // derive the visible selection from the live list instead of trusting the
   // stored index (same contract as mentionSelected below).
@@ -2425,6 +2460,16 @@ export function PromptInput({
     // Read the live draft: typing `/`, Esc and more text can arrive in the
     // same stdin batch before React has rendered the command menu (#1310).
     const current = valueRef.current
+    const vimCommandDraft = vimEnabledRef.current && isVimCommandDraft(current, channel)
+    // `/vim` COMMAND: Esc returns to NORMAL and keeps the command draft.
+    // Chat calls this through the controller before the prompt listener sees
+    // Esc, so consuming it here also keeps the slash menu's clear path away.
+    if (!expandedRef.current && vimInsertRef.current && vimCommandDraft) {
+      vimPendingRef.current = ''
+      vimInsertRef.current = false
+      setVimInsert(false)
+      return true
+    }
     if (!expandedRef.current && !selectionActive) {
       const singleLine = !current.includes('\n')
       const { token: currentSlash, blockedByFold } = singleLine
@@ -2444,7 +2489,11 @@ export function PromptInput({
         refreshSlashMenu(tick => tick + 1)
         return true
       }
-      if (singleLine && current.startsWith('/') && slashRows.length > 0 && midSlashToken === undefined) {
+      if (
+        singleLine
+        && !vimCommandDraft
+        && current.startsWith('/') && slashRows.length > 0 && midSlashToken === undefined
+      ) {
         clearDraftUndoably()
         return true
       }
@@ -2962,6 +3011,25 @@ export function PromptInput({
           editorBusyRef.current = false
         }
       })()
+      return
+    }
+
+    // vim INSERT (not COMMAND): every Enter variant and every CR/LF already
+    // carried in the input inserts real newline text and never submits.
+    // Termux delivers pasted line breaks as plain CR/LF (not bracketed paste),
+    // so a multi-line paste may arrive as one chunk or several chunks. This
+    // must run before the whole-line submit paths below. COMMAND keeps the
+    // original Enter handling so slash completion/execution still works.
+    if (
+      vimEnabledRef.current
+      && vimInsertRef.current
+      && !isVimCommandDraft(valueRef.current, channel)
+      && (key.return || input.includes('\n') || input.includes('\r'))
+    ) {
+      const text = input.includes('\n') || input.includes('\r')
+        ? sanitizeEditableText(input.replace(/\r\n/g, '\n').replace(/\r/g, '\n'))
+        : '\n'
+      insertAtCaret(text === '' ? '\n' : text)
       return
     }
 
@@ -3785,10 +3853,10 @@ export function PromptInput({
   // Narrow terminals: the usable width follows the real terminal down to a
   // single column — a fixed floor of 10 would wrap far too early and park
   // the declared cursor past the value box's actual width.
-  // The vim badge ('INSERT '/'NORMAL ', 7 cols) sits BEFORE the value box in
-  // the same row, so the wrap budget must shrink by its width or long lines
-  // would be clipped at the value box's right edge.
-  const vimBadgeCols = vimEnabled ? 7 : 0
+  // The vim badge ('INSERT '/'NORMAL ', 7 cols; 'COMMAND ', 8 cols) sits
+  // BEFORE the value box in the same row, so the wrap budget must shrink by
+  // its width or long lines would be clipped at the value box's right edge.
+  const vimBadgeCols = vimEnabled ? (vimCommand ? 8 : 7) : 0
   // 行首会话入口占列：未传 onOpenSessions 时按钮整体不渲染，预算同步归还
   // （既有调用方的可用列数逐列不变）。用实测常量而不是 stringWidth：该字符
   // 是 U+1F3E0+VS15，stringWidth 按码点算 2（含 VS15 仍是 2），终端只给 1，
@@ -4558,8 +4626,8 @@ export function PromptInput({
       {/* 状态行：vim 徽标 · 行列 · 右侧键位提示 */}
       <Box flexDirection="row" flexShrink={0} paddingLeft={1} paddingRight={1}>
         {vimEnabled && (
-          <Text bold color={vimInsert ? 'success' : 'warning'}>
-            {vimInsert ? 'INSERT' : 'NORMAL'}{' '}
+          <Text bold color={vimInsert && !vimCommand ? 'success' : 'warning'}>
+            {vimCommand ? 'COMMAND' : vimInsert ? 'INSERT' : 'NORMAL'}{' '}
           </Text>
         )}
         <Text dimColor>
@@ -4867,8 +4935,8 @@ export function PromptInput({
             working={channel.working}
           />
           {vimEnabled && (
-            <Text bold color={vimInsert ? 'success' : 'warning'}>
-              {vimInsert ? 'INSERT' : 'NORMAL'} </Text>
+            <Text bold color={vimInsert && !vimCommand ? 'success' : 'warning'}>
+              {vimCommand ? 'COMMAND' : vimInsert ? 'INSERT' : 'NORMAL'} </Text>
           )}
           <Box
             ref={expanded ? undefined : valueBoxRef}

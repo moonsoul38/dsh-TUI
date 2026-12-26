@@ -1,0 +1,65 @@
+name: Android mobile build
+
+# Fork-only build: compile + focused regressions in Actions, then upload an
+# installable npm tarball for Termux/Android (never compiled on the device).
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - android-mobile-input
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      DSH_TUI_LANG: zh
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - run: pnpm compile
+
+      - name: Verify clean compile output
+        run: |
+          test -f lib/types/index.js
+          test -f lib/types/dsh-adapter/invariant.js
+
+      - name: Host contract regression (renamed dsh-termux host)
+        run: node --import tsx/esm scripts/verify-host-contract.ts
+
+      - name: Vim mobile-input regression
+        run: node scripts/verify-vim-mobile-input.mjs
+
+      - name: Existing vim-mode regression
+        run: node scripts/verify-vim-mode.mjs
+
+      - name: Pack installable tarball
+        run: |
+          mkdir -p dist
+          node scripts/with-publish-manifest.mjs npm pack --ignore-scripts --pack-destination dist
+          (cd dist && sha256sum *.tgz > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dsh-tui-android-mobile
+          path: |
+            dist/*.tgz
+            dist/SHA256SUMS
+          retention-days: 14
+          if-no-files-found: error
