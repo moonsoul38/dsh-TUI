@@ -47,7 +47,7 @@ class FakeStdin extends PassThrough {
   unref(): this { return this }
 }
 
-const markerLines = ['dsh-v4', '37 t/s', 'high', 'plan', 'cache 82.2%', '12k→6.8k', '0.1200 CNY', 'main', 'proj', 'ctx 34%']
+const markerLines = ['dsh-v4', '37 t/s', 'high', 'plan mode', 'cache 82.2%', '12.3k→6.8k', '0.1200 CNY', 'main', 'proj', 'ctx 34%']
 
 function makeChannel(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -200,7 +200,11 @@ function footerLayout(columns: number, out: { rows: string[]; screen: string }):
   }))
   const layout = footerLayout(72, out)
   check('non-compact footer wraps to two field rows', layout.fieldRows === 2, JSON.stringify(layout))
-  check('non-compact wrapped footer shows every field', layout.allMarkers, out.screen)
+  const nonCompactMarkers = [
+    'dsh-v4', '37 t/s', 'high', 'plan mode', 'cache 82.2%',
+    '12.3k→6.8k', '0.1200 CNY', 'main', '/home/user/proj', 'ctx 34k/100k (34%)',
+  ]
+  check('non-compact wrapped footer shows every field', nonCompactMarkers.every(marker => out.screen.includes(marker)), out.screen)
 }
 
 console.log(failed === 0 ? '\nall statusbar wrap checks passed' : `\n${failed} statusbar wrap check(s) failed`)
