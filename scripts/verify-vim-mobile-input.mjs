@@ -156,10 +156,20 @@ const clearDraft = async () => {
   await settle(() => draft() === '')
 }
 
-// ── enable vim: INSERT badge ──────────────────────────────
-stdin.write('/vim\r')
-check('vim on notify', await settled(() => notice(/vim mode on/i)))
-check('vim on: INSERT badge', await settled(() => badge() === 'INSERT'), badge())
+// ── vim is on by default: INSERT badge ────────────────────
+check('default vim on: INSERT badge', await settled(() => badge() === 'INSERT'), badge())
+
+// ── working turn: INSERT Esc→NORMAL; NORMAL Esc interrupts ─
+channel.working = true
+const cancelsBefore = channel.cancelCalls
+stdin.write('\x1b') // INSERT → NORMAL, no interrupt
+await settle(() => badge() === 'NORMAL')
+check('working: INSERT Esc switches NORMAL without interrupting', channel.cancelCalls === cancelsBefore, `cancel=${channel.cancelCalls}`)
+stdin.write('\x1b') // NORMAL: interrupt
+check('working: NORMAL Esc interrupts', await settled(() => channel.cancelCalls === cancelsBefore + 1), `cancel=${channel.cancelCalls}`)
+channel.working = false
+stdin.write('i') // back to INSERT for the input tests
+await settle(() => badge() === 'INSERT')
 
 // ── INSERT: plain Enter inserts a newline, never submits ──
 stdin.write('hello')

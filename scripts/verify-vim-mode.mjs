@@ -15,8 +15,9 @@
  *   insert) work; edits keep their undo snapshots
  * - `/vim` off → 'vim mode off' notify, badge gone, typing normal again
  * - NORMAL Esc on a non-empty draft does NOT clear it (vim owns Esc)
- * - working turn: Esc stays with vim in BOTH submodes (chat:cancel yields;
- *   interrupt via Ctrl+C) — cancel counter stays 0
+ * - vim starts ON by default (INSERT badge)
+ * - working turn: INSERT Esc switches to NORMAL without interrupting;
+ *   NORMAL Esc interrupts the running turn (chat:cancel fires)
  * - pending `d` + Esc cancels the operator (next `x` deletes normally)
  * - undo stack is cleared when vim is toggled off (re-enabled vim cannot
  *   `u` past pre-toggle edits, but new edits still undo)
@@ -169,17 +170,14 @@ const draft = () => promptText().replace(/^(INSERT|NORMAL)\s*/, '')
 const badge = () => (screen().includes('INSERT') ? 'INSERT' : screen().includes('NORMAL') ? 'NORMAL' : 'none')
 const notice = (re) => notifications.some(n => re.test(String(n.text)))
 
-// ── baseline: no vim mode yet ──────────────────────────────
+// ── baseline: vim mode is ON by default (INSERT) ───────────
+check('default: vim INSERT badge', await settled(() => badge() === 'INSERT'), badge())
 stdin.write('v')
-check('baseline: plain v types', await settled(() => promptText().includes('v')), JSON.stringify(promptText()))
-check('baseline: no vim badge', badge() === 'none', badge())
+check('default: plain v types', await settled(() => promptText().includes('v')), JSON.stringify(promptText()))
 stdin.write('\x03')
-await settle(() => promptText() === '')
+await settle(() => draft() === '')
 
-// ── /vim on: INSERT badge, typing works ────────────────────
-stdin.write('/vim\r')
-check('vim on notify', await settled(() => notice(/vim mode on/i)), JSON.stringify(notifications.map(n => n.text)))
-check('vim on: INSERT badge', await settled(() => badge() === 'INSERT'), badge())
+// ── INSERT typing ──────────────────────────────────────────
 stdin.write('hello world')
 check('insert types hello world', await settled(() => draft() === 'hello world'), JSON.stringify(draft()))
 
@@ -230,16 +228,14 @@ check('j: down one line, x deletes its first char', await settled(() => screen()
 stdin.write('I> ')
 check('I: insert at line start', await settled(() => screen().includes('> econd')), JSON.stringify(screen()))
 
-// ── working turn: Esc stays with vim in BOTH submodes ─────
-// Chat's chat:cancel must yield while vim is on (interrupt via Ctrl+C).
+// ── working turn: INSERT Esc → NORMAL; NORMAL Esc interrupts ─
 channel.working = true
 const cancelsBefore = channel.cancelCalls
 stdin.write('\x1b') // INSERT → NORMAL
 await settle(() => badge() === 'NORMAL')
-check('working: esc in vim insert does not interrupt', channel.cancelCalls === cancelsBefore, `cancel=${channel.cancelCalls}`)
-stdin.write('\x1b') // NORMAL: no-op, still no interrupt
-await sleep(120) // 固定窗:探针 cancelCalls 不得增加（Esc 归 vim，不打断）
-check('working: esc in vim normal does not interrupt', channel.cancelCalls === cancelsBefore, `cancel=${channel.cancelCalls}`)
+check('working: esc in vim insert switches NORMAL without interrupting', channel.cancelCalls === cancelsBefore, `cancel=${channel.cancelCalls}`)
+stdin.write('\x1b') // NORMAL: interrupt the running turn
+check('working: esc in vim normal interrupts', await settled(() => channel.cancelCalls === cancelsBefore + 1), `cancel=${channel.cancelCalls}`)
 channel.working = false
 
 // ── pending `d` + Esc cancels the operator ────────────────

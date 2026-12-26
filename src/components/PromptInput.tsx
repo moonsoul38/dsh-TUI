@@ -775,12 +775,13 @@ export function PromptInput({
    * i/a/o (…) return to INSERT. Enabled in insert mode so the transition
    * is seamless; an INSERT draft shaped like a slash command shows COMMAND
    * (and keeps Enter's command completion/execution), unknown slash paths
-   * fall back to INSERT. The mode is session-scoped (not persisted).
+   * fall back to INSERT. The mode is on by default and session-scoped
+   * (`/vim` can toggle it off; it is not persisted across restarts).
    */
-  const [vimEnabled, setVimEnabled] = React.useState(false)
+  const [vimEnabled, setVimEnabled] = React.useState(true)
   /** Insert submode (false = vim NORMAL; true = INSERT or derived COMMAND). */
   const [vimInsert, setVimInsert] = React.useState(true)
-  const vimEnabledRef = React.useRef(false)
+  const vimEnabledRef = React.useRef(true)
   const vimInsertRef = React.useRef(true)
   vimEnabledRef.current = vimEnabled
   vimInsertRef.current = vimInsert
@@ -2533,6 +2534,21 @@ export function PromptInput({
     const stagedContexts = channel.attachedContexts ?? []
     if (!vimEnabledRef.current && stagedContexts.length > 0) {
       for (const staged of [...stagedContexts]) channel.detachContext(staged.id)
+      return true
+    }
+    // vim INSERT: Esc is the mode key (switch to NORMAL) and is consumed
+    // here so Chat's working-turn Esc does not interrupt on that keypress.
+    if (vimEnabledRef.current && vimInsertRef.current) {
+      vimPendingRef.current = ''
+      vimInsertRef.current = false
+      setVimInsert(false)
+      return true
+    }
+    // vim NORMAL: a pending operator owns the first Esc; otherwise leave Esc
+    // unconsumed so Chat can interrupt a running turn (or PromptInput no-ops
+    // while idle). COMMAND already returned above.
+    if (vimEnabledRef.current && vimPendingRef.current !== '') {
+      vimPendingRef.current = ''
       return true
     }
     return false

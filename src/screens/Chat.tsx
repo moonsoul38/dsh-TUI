@@ -6373,7 +6373,7 @@ export function Chat({
       // though Chat's global listener runs first. Only an unconsumed Esc
       // reaches the working-turn interrupt below.
       event.stopImmediatePropagation()
-    } else if (key.escape && channel.working && !helpOpen && !promptControllerRef.current?.vimActive()) {
+    } else if (key.escape && channel.working && !helpOpen) {
       // Esc interrupts a running turn (the prompt input
       // only sees esc when idle, where it has the double-tap-clear meaning).
       // With messages queued, the queue DOCKS (Claude Code parity): the
@@ -6381,9 +6381,9 @@ export function Chat({
       // the composer's dock hint offers ↑ to edit one / ⏎ to send them all
       // — nothing auto-sends. Already-docked rows dock nothing new; the
       // turn still needs its plain abort.
-      // vim mode (either submode) yields: there Esc is a MODE key (INSERT→
-      // NORMAL, NORMAL = no-op/cancel pending d) and the prompt owns it;
-      // interrupting still works via Ctrl+C / Ctrl+Enter.
+      // vim INSERT consumes Esc as its mode key before this branch
+      // (consumeEscape), while vim NORMAL reaches here and interrupts the
+      // running turn just like non-vim mode.
       const undocked = channel.pending.some(item => item.docked !== true)
       if (undocked) {
         // Docking is Esc's documented meaning for queued rows, and it starts
@@ -6407,7 +6407,6 @@ export function Chat({
       && !helpOpen
       && !channel.working
       && channel.compaction?.cancellable === true
-      && !promptControllerRef.current?.vimActive()
     ) {
       // Idle Esc otherwise falls through to the prompt's double-tap-clear;
       // while a manual compaction runs, stopping it is what the status row
