@@ -2461,13 +2461,17 @@ export function PromptInput({
     // same stdin batch before React has rendered the command menu (#1310).
     const current = valueRef.current
     const vimCommandDraft = vimEnabledRef.current && isVimCommandDraft(current, channel)
-    // `/vim` COMMAND: Esc returns to NORMAL and keeps the command draft.
-    // Chat calls this through the controller before the prompt listener sees
-    // Esc, so consuming it here also keeps the slash menu's clear path away.
-    if (!expandedRef.current && vimInsertRef.current && vimCommandDraft) {
+    // `/vim` COMMAND: Esc returns to NORMAL and keeps the command draft;
+    // NORMAL Esc on the same draft is a no-op (the slash menu stays open and
+    // the command can still be run with Enter). Chat calls this through the
+    // controller before the prompt listener sees Esc, so consuming it here
+    // also keeps the slash menu's clear path away.
+    if (!expandedRef.current && vimCommandDraft) {
       vimPendingRef.current = ''
-      vimInsertRef.current = false
-      setVimInsert(false)
+      if (vimInsertRef.current) {
+        vimInsertRef.current = false
+        setVimInsert(false)
+      }
       return true
     }
     if (!expandedRef.current && !selectionActive) {

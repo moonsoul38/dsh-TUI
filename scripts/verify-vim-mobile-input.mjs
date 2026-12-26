@@ -237,14 +237,17 @@ check(
 )
 
 // ── COMMAND Enter executes completed prefix as well ───────
+await sleep(120) // 固定窗: handleEnter's 80ms Enter debounce has elapsed
 notifications.length = 0
 stdin.write('/vim')
 await settle(() => screen().includes('/vim'))
+await sleep(120) // 固定窗: separate the typed line from the Enter key
 stdin.write('\r')
 await settle(() => notice(/vim mode on/i))
 check('re-enabled vim lands in INSERT', await settled(() => badge() === 'INSERT'), badge())
 stdin.write('/vi')
 check('COMMAND prefix /vi recognized again', await settled(() => badge() === 'COMMAND'), badge())
+await sleep(120) // 固定窗: separate from the enabling Enter
 notifications.length = 0
 stdin.write('\r')
 check(
